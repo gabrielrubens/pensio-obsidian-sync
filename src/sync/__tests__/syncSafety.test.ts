@@ -35,6 +35,10 @@
  * - onFileDeleted dropping the history at once again → "stays in the history
  *   until Pensio has answered its delete" RED;
  * - processDeletes not queueing a failed delete again → the same test RED.
+ * Re-checked 2026-10-27, when the two tests that waited a number of turns
+ * (`settleUntil`) were made to await the sync itself: syncAll without the
+ * in-flight join → "joins it" RED; the startup-sync checks are listed in
+ * "the automatic sync".
  */
 import { TFile } from 'obsidian';
 import { BulkSyncItem, PensioSettings } from '../../types';
@@ -68,12 +72,22 @@ function setup(folders = ['Diary'], files: FakeFile[] = [{ path: 'Diary/2026-10-
 }
 
 /**
- * Let real I/O finish (hashing a note uses crypto.subtle) until `done`, or
- * give up after a long while. ⛔ Not a fixed number of turns: CI's runner is
- * slower, and a fixed count that was enough here timed out there.
+ * Every sync the engine starts, as its own promise, so a test awaits the sync
+ * itself. ⛔ Not a number of event-loop turns: a sync does real I/O (hashing a
+ * note uses crypto.subtle), and `settleUntil`, which waited at most 500 turns,
+ * gave up before the sync finished on a slow CI runner (run 40593850117:
+ * "Received number of calls: 0"). Reproduced here by making the note read
+ * take 600 turns: both tests that used it went red.
  */
-async function settleUntil(done: () => boolean, turns = 500): Promise<void> {
-    for (let i = 0; i < turns && !done(); i++) await new Promise(resolve => setImmediate(resolve));
+function syncsStarted(engine: SyncEngine): Promise<unknown>[] {
+    const started: Promise<unknown>[] = [];
+    const syncAll = engine.syncAll.bind(engine);
+    jest.spyOn(engine, 'syncAll').mockImplementation((...args) => {
+        const sync = syncAll(...args);
+        started.push(sync);
+        return sync;
+    });
+    return started;
 }
 
 const sentPaths = (api: { bulkSync: jest.Mock }): string[] =>
@@ -165,10 +179,21 @@ describe('a deleted note', () => {
 
 describe('the automatic sync', () => {
     it('stopping cancels the startup sync, so a burst of restarts syncs once', async () => {
+        // ⭐ Fake timers decide when a sync STARTS; the test then awaits that
+        // sync's own promise, so how long its I/O takes cannot change the
+        // answer. Sabotage-checked (2026-10-27), each alone then restored:
+        // - stop() without clearing initialSyncTimer → RED (the timer count;
+        //   without that assertion it stayed green, since the callback's
+        //   `!this.watching` check skips the sync, and only removing both
+        //   went red, as two syncs started);
+        // - startAutoSync not keeping its timer → RED (a sync starts early).
+        // ⚠️ The callback's `!this.watching` check alone stays green: stop()
+        // covers it. startAutoSync's own clearTimeout alone stays green here
+        // too, since every restart here stops first; the next test covers it.
         jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
-        const flush = () => settleUntil(() => false, 100);
         try {
             const { engine } = setup();
+            const started = syncsStarted(engine);
             const syncs = jest.fn();
             engine.onSyncSucceeded = syncs;
 
@@ -179,18 +204,53 @@ describe('the automatic sync', () => {
                 engine.startWatching();
                 engine.startAutoSync();
                 await jest.advanceTimersByTimeAsync(1000);
-                await flush();
+                expect(started).toHaveLength(0);       // no save's sync ran early
             }
             await jest.advanceTimersByTimeAsync(6000);
-            await settleUntil(() => syncs.mock.calls.length > 0);
-            await flush();
-            expect(syncs).toHaveBeenCalledTimes(1);   // one sync, 5 s after the last save
+            expect(started).toHaveLength(1);           // one sync, 5 s after the last save
+            await Promise.all(started);
+            expect(syncs).toHaveBeenCalledTimes(1);    // and it finished
 
             engine.startAutoSync();
-            engine.stopWatching();                    // stopped before its 5 s
+            engine.stopWatching();                     // stopped before its 5 s
+            // Cancelled, not merely ignored when it fires: the callback's own
+            // `!this.watching` check would hide a stop() that forgot the timer.
+            expect(jest.getTimerCount()).toBe(0);
             await jest.advanceTimersByTimeAsync(6000);
-            await flush();
+            expect(started).toHaveLength(1);
+            await Promise.all(started);
             expect(syncs).toHaveBeenCalledTimes(1);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    it('started again without a stop replaces the pending startup sync', async () => {
+        // ⭐ Every caller today (main.ts::restartAutoSync) stops first, which
+        // is why the test above cannot see startAutoSync's own clearTimeout.
+        // This one restarts without a stop. Sabotage-checked (2026-10-27):
+        // startAutoSync without that clearTimeout → RED on the timer count,
+        // and, with that line deleted too, RED on a sync at the first start's
+        // 5 s; restored → green.
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+        try {
+            const { engine } = setup();
+            const started = syncsStarted(engine);
+            engine.startWatching();
+
+            engine.startAutoSync();
+            await jest.advanceTimersByTimeAsync(1000);
+            engine.startAutoSync();                    // again, still watching
+            expect(jest.getTimerCount()).toBe(2);      // one startup sync + the interval
+
+            await jest.advanceTimersByTimeAsync(4000); // the first start's 5 s
+            expect(started).toHaveLength(0);
+            await jest.advanceTimersByTimeAsync(1000); // the second start's 5 s
+            expect(started).toHaveLength(1);
+            await jest.advanceTimersByTimeAsync(6000);
+            expect(started).toHaveLength(1);
+            await Promise.all(started);
+            engine.stopWatching();
         } finally {
             jest.useRealTimers();
         }
@@ -231,12 +291,17 @@ describe('a sync', () => {
     it('started while another runs joins it, and gets its real result', async () => {
         const { engine, api } = setup();
         let release: () => void = () => undefined;
-        api.bulkSync.mockImplementation(() => new Promise(resolve => { release = () => resolve(ok); }));
+        let uploading: () => void = () => undefined;
+        const upload = new Promise<void>(resolve => { uploading = resolve; });
+        api.bulkSync.mockImplementation(() => {
+            uploading();
+            return new Promise(resolve => { release = () => resolve(ok); });
+        });
 
         const automatic = engine.syncAll();
         const pressed = engine.syncAll(false, { asked: true });
         // The upload is under way (and held) before it is let go.
-        await settleUntil(() => api.bulkSync.mock.calls.length > 0);
+        await upload;
         release();
 
         const [a, b] = await Promise.all([automatic, pressed]);

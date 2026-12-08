@@ -18,7 +18,8 @@
  * - a 429 is not retried inside the refresh, and carries its Retry-After
  *   (F20) — `break` removed → "a 429 is not retried" RED;
  * - a refresh that lands after new tokens were taken is dropped (F23) — the
- *   generation check removed → "a refresh in flight" RED.
+ *   generation check removed → "a refresh in flight" RED. Re-checked
+ *   2026-10-27, after it was made to await the request rather than one turn.
  */
 
 import { requestUrl } from 'obsidian';
@@ -318,10 +319,19 @@ describe('TokenManager', () => {
         it('a refresh in flight when new tokens arrive is dropped, not written over them', async () => {
             await manager.initialize(EXPIRING_ACCESS(), REFRESH_TOKEN);
             let answer: (value: unknown) => void = () => undefined;
-            mockRequestUrl.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+            let asking: () => void = () => undefined;
+            const asked = new Promise<void>(resolve => { asking = resolve; });
+            mockRequestUrl.mockImplementationOnce(() => {
+                asking();
+                return new Promise(resolve => { answer = resolve; });
+            });
 
             const stale = manager.refreshToken();
-            await new Promise(resolve => setImmediate(resolve));
+            // ⛔ Not one setImmediate turn: that guessed the refresh had reached
+            // the network by then. With two awaits added before the request
+            // (probe, 2026-10-27) `answer` was still the no-op and the test hung
+            // to jest's 5 s timeout. It now waits for the request itself.
+            await asked;
             const fresh = FRESH_ACCESS();
             await manager.initialize(fresh, 'the-new-connections-refresh');
             answer(refreshSuccess(true));
